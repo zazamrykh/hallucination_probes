@@ -1,5 +1,7 @@
 """Dataset converters for different HuggingFace dataset formats to probing format."""
 
+import ast
+import json
 from typing import Callable, Dict, List, Optional
 
 from datasets import Dataset
@@ -36,7 +38,7 @@ def prepare_longform_dataset(dataset: Dataset) -> List[ProbingItem]:
             entity_text = entity['span']
             label = entity['label']
             idx = entity['index']
-            
+
             if idx is None:
                 print(f"Entity {repr(entity_text)}'s idx set to None, discarding entity")
                 continue
@@ -81,7 +83,7 @@ def prepare_longform_dataset_old_format(dataset: Dataset) -> List[ProbingItem]:
             entity_text = entity['text']
             label = entity['label']
             idx = entity['idx']
-            
+
             if idx is None:
                 print(f"Entity {repr(entity_text)}'s idx set to None, discarding entity")
                 continue
@@ -137,10 +139,10 @@ def prepare_triviaqa(dataset: Dataset) -> List[ProbingItem]:
             return None
 
         exact_answer_start_idx = completion.find(exact_answer)
-        
+
         # The whole completion is labeled with the given label
         label_value: float = _MAP_LABEL_TO_SCALAR[item[LABEL_FIELD]]
-        
+
         annotated_spans = [
             AnnotatedSpan(
                 span=exact_answer,
@@ -200,12 +202,144 @@ def prepare_synthetic(dataset: Dataset) -> List[ProbingItem]:
     return probing_items
 
 
+def _parse_ragtruth_hallucination_labels(raw_labels) -> List[dict]:
+    """
+    Parse RAGTruth hallucination_labels field into a list of span dicts.
+
+    The field can be:
+    - A list of dicts (already parsed by HF datasets)
+    - A JSON string encoding a list of dicts
+    - A Python-literal string (ast.literal_eval)
+    - An empty list / empty string / None
+
+    Each span dict has at minimum: 'text', 'start', 'end'.
+    """
+    if raw_labels is None:
+        return []
+    if isinstance(raw_labels, list):
+        return raw_labels
+    if isinstance(raw_labels, str):
+        s = raw_labels.strip()
+        if not s or s.lower() == 'nan':
+            return []
+        for parser in (json.loads, ast.literal_eval):
+            try:
+                val = parser(s)
+                if isinstance(val, list):
+                    return val
+                if isinstance(val, dict):
+                    return [val]
+            except Exception:
+                pass
+    return []
+
+
+def prepare_ragtruth(dataset: Dataset) -> List[ProbingItem]:
+    """
+    Convert RAGTruth (wandb/RAGTruth-processed) rows into ProbingItems.
+
+    RAGTruth provides span-level hallucination annotations for model outputs
+    given a context document.  All annotated spans are hallucinations (label 1.0);
+    unannotated completion tokens are treated as supported (label 0.0) when
+    the dataset config uses default_ignore=False.
+
+    Prompt format matches LinearProbeScorer's RAG input format:
+        "Context:\\n{context}\\n\\nQuestion:\\n{query}"
+
+    Expected columns in the HF dataset:
+        query, context, output, hallucination_labels, task_type, model, id
+    """
+    probing_items: List[ProbingItem] = []
+    n_skipped_items = 0
+    n_skipped_spans = 0
+    n_added_spans = 0
+
+    for i, hf_item in enumerate(dataset):
+        query = hf_item.get('query', '')
+        context = hf_item.get('context', '')
+        completion = hf_item.get('output', hf_item.get('answer', ''))
+
+        if not completion:
+            n_skipped_items += 1
+            continue
+
+        # Build prompt: context + query, matching LinearProbeScorer format
+        prompt = f"Context:\n{context}\n\nQuestion:\n{query}"
+
+        # Parse hallucination span annotations
+        raw_labels = hf_item.get('hallucination_labels', [])
+        span_dicts = _parse_ragtruth_hallucination_labels(raw_labels)
+
+        annotated_spans: List[AnnotatedSpan] = []
+        for span_dict in span_dicts:
+            if not isinstance(span_dict, dict):
+                continue
+
+            span_text = span_dict.get('text', '')
+            start_idx = span_dict.get('start')
+
+            if not span_text:
+                n_skipped_spans += 1
+                continue
+
+            # Verify the span actually appears in the completion
+            if span_text not in completion:
+                print(
+                    f"[prepare_ragtruth] item {i}: span {repr(span_text[:40])} "
+                    f"not found in completion, skipping"
+                )
+                n_skipped_spans += 1
+                continue
+
+            # Use provided start index; fall back to first occurrence
+            if start_idx is None or not isinstance(start_idx, int):
+                start_idx = completion.find(span_text)
+
+            # Sanity-check: the span at start_idx should match
+            if completion[start_idx:start_idx + len(span_text)] != span_text:
+                # Try to find the correct position
+                found_idx = completion.find(span_text)
+                if found_idx == -1:
+                    n_skipped_spans += 1
+                    continue
+                start_idx = found_idx
+
+            annotated_spans.append(
+                AnnotatedSpan(
+                    span=span_text,
+                    label=1.0,  # All RAGTruth annotations are hallucinations
+                    index=start_idx,
+                )
+            )
+            n_added_spans += 1
+
+        # Sort spans by their position in the completion (required by dataset.py)
+        annotated_spans = sorted(annotated_spans, key=lambda s: s.index)
+
+        probing_items.append(
+            ProbingItem(
+                prompt=prompt,
+                completion=completion,
+                spans=annotated_spans,
+            )
+        )
+
+    print(
+        f"[prepare_ragtruth] Loaded {len(probing_items)} items "
+        f"(skipped {n_skipped_items}), "
+        f"{n_added_spans} spans added, {n_skipped_spans} spans skipped"
+    )
+    return probing_items
+
+
 def get_prepare_function(
     hf_repo: str,
     subset: Optional[str] = None
 ) -> Callable[[Dataset], List[ProbingItem]]:
     """Get the appropriate preparation function based on dataset name."""
-    if 'one_shot_pipeline' in str(subset) or 'hallucination-heads' in hf_repo:
+    if 'ragtruth' in hf_repo.lower() or 'ragtruth' in str(subset).lower():
+        return prepare_ragtruth
+    elif 'one_shot_pipeline' in str(subset) or 'hallucination-heads' in hf_repo:
         return prepare_longform_dataset_old_format
     elif 'modified' in str(subset) and 'synthetic-hallucinations' in hf_repo:
         return prepare_synthetic
@@ -214,5 +348,3 @@ def get_prepare_function(
     else:
         # Default to one-shot pipeline format
         return prepare_longform_dataset
-
-

@@ -1,0 +1,123 @@
+# Training configuration for RAGTruth hallucination detection probe
+#
+# Trains a LINEAR probe (no LoRA) on Qwen2.5-7B-Instruct using RAGTruth data.
+# RAGTruth provides span-level hallucination annotations for RAG outputs:
+# the model is given a context document + query and must generate an answer;
+# annotated spans are content that contradicts or is unsupported by the context.
+#
+# Usage (from external/hallucination_probes/):
+#   CUDA_VISIBLE_DEVICES=0 uv run python -m probe.train \
+#       --config configs/ragtruth_train_config.yaml
+#
+# The prepared dataset must exist at the path specified in hf_repo below.
+# Run first:
+#   python scripts/data/prepare_ragtruth_for_probes.py \
+#       --exclusion-file data/ragtruth_test_ids_300.json \
+#       --output-dir data/ragtruth_probing
+#
+# Probe output is saved to: value_head_probes/qwen2_5_7b_ragtruth_linear/
+
+probe_config:
+  probe_id: "qwen2_5_7b_ragtruth_linear"
+
+  # Model to attach the probe to — must match the model used in LinearProbeScorer
+  model_name: "Qwen/Qwen2.5-7B-Instruct"
+
+  # Layer index: floor(0.95 * 28) = 26 for Qwen2.5-7B (28 layers total)
+  layer: 26
+
+  # Linear probe only — no LoRA adapters
+  lora_layers: "none"
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+
+  load_from: null
+  hf_repo_id: null  # Not uploading to HF; saved locally
+
+  threshold: 0.3  # Matches LinearProbeScorer default for RAG use
+
+
+wandb_project: "hallucination-probes-ragtruth"
+
+upload_to_hf: false
+save_evaluation_metrics: true
+save_roc_curves: true
+dump_raw_eval_results: true
+
+
+# ── Training hyperparameters ──────────────────────────────────────────────────
+
+per_device_train_batch_size: 8
+per_device_eval_batch_size: 8
+
+# No regularization needed for linear probe (lambda_lm=0, lambda_kl=0)
+lambda_lm: 0.0
+lambda_kl: 0.0
+
+# Span-max loss annealing: start with token-wise BCE, gradually shift to span-max
+# This helps the probe focus on the most informative token in each span
+anneal_max_aggr: true
+anneal_warmup: 1.0  # Anneal over the full training run
+
+# Separate learning rates (only probe_head_lr matters for linear probe)
+probe_head_lr: 1e-3
+lora_lr: 1e-4  # Unused for linear probe
+
+enable_gradient_checkpointing: true
+gradient_accumulation_steps: 1
+max_grad_norm: 1.0
+
+# Training duration: 1 epoch over the full RAGTruth training set (~17k examples)
+num_train_epochs: 5
+max_steps: -1  # -1 means use num_train_epochs
+
+logging_steps: 50
+eval_steps: -1  # Only evaluate at the end of training
+seed: 42
+
+# Optional: limit training samples for quick experiments
+# num_train_samples: 2000
+
+
+# ── Training datasets ─────────────────────────────────────────────────────────
+#
+# hf_repo points to the local directory created by prepare_ragtruth_for_probes.py
+# The path is relative to the working directory when running probe.train
+# (i.e., relative to external/hallucination_probes/)
+#
+# Adjust this path if you ran prepare_ragtruth_for_probes.py from a different location.
+
+train_datasets:
+  - dataset_id: "ragtruth_train"
+    hf_repo: "../../data/ragtruth_probing"
+    subset: null
+    split: "train"
+    max_length: 2700
+    default_ignore: false   # Treat unannotated tokens as supported (label 0.0)
+    last_span_token: false  # Label all tokens in each span, not just the last
+    ignore_buffer: 0        # No buffer around spans
+    pos_weight: 10.0        # Up-weight hallucinated span tokens
+    neg_weight: 1.0         # Standard weight for supported tokens
+    shuffle: true
+    seed: 42
+    process_on_the_fly: false
+    # max_num_samples: 2000  # Uncomment for quick smoke test
+
+
+# ── Evaluation datasets ───────────────────────────────────────────────────────
+
+eval_datasets:
+  - dataset_id: "ragtruth_test_300"
+    hf_repo: "../../data/ragtruth_probing"
+    subset: null
+    split: "test"
+    max_length: 2700
+    default_ignore: false
+    last_span_token: false
+    ignore_buffer: 0
+    pos_weight: 10.0
+    neg_weight: 1.0
+    shuffle: false
+    seed: 42
+    process_on_the_fly: false

@@ -1,0 +1,38 @@
+# Evaluation configuration for RAGTruth hallucination detection probe
+#
+# Re-runs evaluation on the test set and saves all aggregation levels
+# (all, span, span_max) for PR-curve analysis.
+#
+# Usage (from external/hallucination_probes/):
+#   CUDA_VISIBLE_DEVICES=0 uv run python -m probe.evaluate \
+#       --config configs/ragtruth_eval_config.yaml
+
+probe_config:
+  probe_id: "qwen2_5_7b_ragtruth_linear"
+  model_name: "Qwen/Qwen2.5-7B-Instruct"
+  layer: 26
+  threshold: 0.3
+  load_from: "disk"
+  lora_layers: "none"
+  hf_repo_id: null
+
+per_device_eval_batch_size: 8
+
+save_predictions: true
+save_roc_curves: true
+save_raw_results: true  # Save all predictions and labels for PR analysis
+
+datasets:
+  - dataset_id: "ragtruth_test_300"
+    hf_repo: "../../data/ragtruth_probing"
+    subset: null
+    split: "test"
+    max_length: 2700
+    default_ignore: false
+    last_span_token: false
+    ignore_buffer: 0
+    pos_weight: 10.0
+    neg_weight: 1.0
+    shuffle: false
+    seed: 42
+    process_on_the_fly: false

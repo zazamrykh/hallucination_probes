@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 from utils.file_utils import save_jsonl, load_yaml
 from utils.metrics import compute_clf_metrics, plot_roc_curves, print_eval_metrics
 from utils.model_utils import load_model_and_tokenizer
-    
+
 from .dataset import (
     TokenizedProbingDataset,
     create_probing_dataset,
@@ -42,7 +42,7 @@ def evaluate_probe(
 ) -> Dict[str, float]:
     """
     Evaluate a probe on a dataset.
-    
+
     Args:
         probe: The probe to evaluate
         eval_dataloader: DataLoader for evaluation data
@@ -52,7 +52,7 @@ def evaluate_probe(
         save_roc_curves: Whether to save ROC curve plots
         save_dir: Directory to save results
         dump_raw_results: Whether to save raw predictions
-        
+
     Returns:
         Dictionary of evaluation metrics
     """
@@ -113,7 +113,7 @@ def evaluate_probe(
 
         # Filter out ignored tokens
         annotated_tokens_mask = annotated_tokens_mask & (classification_labels != -100.0)
-        
+
         all_probs['span'].extend(probe_probs[annotated_tokens_mask].cpu().numpy())
         all_preds['span'].extend(probe_preds[annotated_tokens_mask].cpu().numpy())
         all_labels['span'].extend(classification_labels[annotated_tokens_mask].cpu().numpy())
@@ -129,11 +129,11 @@ def evaluate_probe(
             for label, (start, end) in zip(span_labels, all_spans):
                 max_prob = probe_probs[i, start:end+1].max().cpu().item()
                 max_pred = probe_preds[i, start:end+1].max().cpu().item()
-                
+
                 all_probs['span_max'].append(max_prob)
                 all_preds['span_max'].append(max_pred)
                 all_labels['span_max'].append(label)
-        
+
         # Update running metrics
         total_lm_loss += outputs["lm_loss"].item()
         total_probe_loss += probe_loss.item()
@@ -159,8 +159,8 @@ def evaluate_probe(
             continue
 
         clf_metrics = compute_clf_metrics(
-            all_preds[agg_level], 
-            all_labels[agg_level], 
+            all_preds[agg_level],
+            all_labels[agg_level],
             all_probs[agg_level]
         )
 
@@ -186,10 +186,10 @@ def evaluate_probe(
     # Save ROC curves
     if save_roc_curves and save_dir:
         plot_roc_curves(
-            all_preds, 
-            all_labels, 
-            all_probs, 
-            save_dir=save_dir, 
+            all_preds,
+            all_labels,
+            all_probs,
+            save_dir=save_dir,
             prefix=metric_key_prefix
         )
 
@@ -199,12 +199,12 @@ def evaluate_probe(
         if metric_key_prefix:
             results_dir = results_dir / metric_key_prefix
         results_dir.mkdir(parents=True, exist_ok=True)
-        
+
         with open(results_dir / 'metrics.json', 'w') as f:
             json.dump(metrics, f, indent=4)
-        
-        # Save raw predictions
-        for agg_level in ['span_max']:
+
+        # Save raw predictions for all aggregation levels
+        for agg_level in ['all', 'span', 'span_max']:
             if len(all_labels[agg_level]) > 0:
                 np.save(results_dir / f'{agg_level}_probs.npy', all_probs[agg_level])
                 np.save(results_dir / f'{agg_level}_preds.npy', all_preds[agg_level])
@@ -224,29 +224,29 @@ def evaluate_on_multiple_datasets(
 ) -> Dict[str, Dict[str, float]]:
     """
     Evaluate probe on multiple datasets.
-    
+
     Args:
         probe: The probe to evaluate
         eval_config: Evaluation configuration
         tokenizer: Tokenizer for the model
-        
+
     Returns:
         Dictionary mapping dataset IDs to their metrics
     """
     all_metrics = {}
-    
+
     # Create output directory
     output_dir = Path(eval_config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    
+
     # Evaluate on each dataset
     for dataset_config in eval_config.dataset_configs:
         print(f"\nEvaluating on {dataset_config.dataset_id}...")
-        
+
         # Create dataset
         dataset = create_probing_dataset(dataset_config, tokenizer)
         print(f"  Dataset size: {len(dataset)} samples")
-        
+
         # Create dataloader
         dataloader = DataLoader(
             dataset,
@@ -254,7 +254,7 @@ def evaluate_on_multiple_datasets(
             collate_fn=tokenized_probing_collate_fn,
             shuffle=False,
         )
-        
+
         # Evaluate
         metrics = evaluate_probe(
             probe=probe,
@@ -266,13 +266,13 @@ def evaluate_on_multiple_datasets(
             save_dir=output_dir if eval_config.save_roc_curves else None,
             dump_raw_results=eval_config.save_raw_results,
         )
-        
+
         # Save metrics
         metrics['dataset_id'] = dataset_config.dataset_id
         save_jsonl([metrics], output_dir / "eval_metrics.jsonl", append=True)
-        
+
         all_metrics[dataset_config.dataset_id] = metrics
-    
+
     return all_metrics
 
 
@@ -283,25 +283,25 @@ def main(eval_config: EvaluationConfig):
     print("Evaluation Configuration:")
     for key, value in eval_config.__dict__.items():
         print(f"  {key}: {value}")
-    
+
     # Load model and tokenizer
     print(f"\nLoading model: {eval_config.probe_config.model_name}")
     model, tokenizer = load_model_and_tokenizer(
         eval_config.probe_config.model_name,
     )
-    
+
     tokenizer.padding_side = 'right'
-    
+
     # Load probe using the config
     print(f"\nLoading probe: {eval_config.probe_config.probe_id}")
     model, probe = setup_probe(model, eval_config.probe_config)
-    
+
     print(f"Device: {next(probe.parameters()).device}")
-    
+
     # Run evaluation
     print(f"\nEvaluating on {len(eval_config.dataset_configs)} datasets...")
     results = evaluate_on_multiple_datasets(probe, eval_config, tokenizer)
-    
+
     # Print summary
     print("\n" + "="*50)
     print("EVALUATION SUMMARY")
@@ -327,11 +327,11 @@ if __name__ == "__main__":
         default="configs/eval_config.yaml",
         help="Path to evaluation configuration file"
     )
-    
+
     args = parser.parse_args()
-    
+
     # Load config from YAML
     config_dict = load_yaml(args.config)
     eval_config = EvaluationConfig(**config_dict)
-    
+
     main(eval_config)

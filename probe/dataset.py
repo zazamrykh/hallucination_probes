@@ -21,7 +21,7 @@ from .dataset_converters import get_prepare_function
 @dataclass
 class TokenizedProbingDatasetConfig:
     """Configuration for tokenizing and labeling a probing dataset at token level."""
-    
+
     dataset_id: str
     hf_repo: str
     subset: Optional[str] = None
@@ -40,7 +40,7 @@ class TokenizedProbingDatasetConfig:
 
 class TokenizedProbingDataset(Dataset):
     """Dataset for probing model activations with annotated spans."""
-    
+
     def __init__(
         self,
         items: List[ProbingItem],
@@ -53,21 +53,21 @@ class TokenizedProbingDataset(Dataset):
         self.processed_items = [None] * len(items)
         self.debug_mode = False
         self.print_first_example = False
-        
+
         self._num_skipped_spans: int = 0
         self._num_added_spans: int = 0
-        
+
         if self.config.shuffle:
             self._shuffle_items()
-        
+
         # Limit samples if specified (do this after shuffling)
         if self.config.max_num_samples:
             self.items = self.items[:self.config.max_num_samples]
             self.processed_items = self.processed_items[:self.config.max_num_samples]
-        
+
         if not self.config.process_on_the_fly:
             self._process_items()
-    
+
     def _process_items(self):
         """Pre-process all items in the dataset."""
         for i, item in tqdm(enumerate(self.items), desc=f"Processing items ({self.config.dataset_id})", total=len(self.items)):
@@ -75,16 +75,16 @@ class TokenizedProbingDataset(Dataset):
                 self.debug_mode = True
             else:
                 self.debug_mode = False
-            
+
             processed_item = self._process_item(item)
             if processed_item:
                 self.processed_items[i] = processed_item
-        
+
         print(f"Dataset {self.config.dataset_id} stats:")
         print(f"\t- Number of added spans: {self._num_added_spans}")
         print(f"\t- Number of skipped spans: {self._num_skipped_spans} / {self._num_added_spans + self._num_skipped_spans}")
         print(f"\t- Total number of items: {len(self.items)}")
-    
+
     def _process_item(self, item: ProbingItem) -> Dict:
         """Process a single example into tokenized format with labels."""
         conversation = [
@@ -92,10 +92,10 @@ class TokenizedProbingDataset(Dataset):
             {'role': 'assistant', 'content': item.completion}
         ]
         full_text = self.tokenizer.apply_chat_template(conversation, tokenize=False)
-        
+
         if self.tokenizer.bos_token and self.tokenizer.bos_token in full_text:
             full_text = full_text.replace(self.tokenizer.bos_token, '')
-        
+
         encoding = self.tokenizer(
             full_text,
             truncation=True,
@@ -104,23 +104,23 @@ class TokenizedProbingDataset(Dataset):
             return_tensors='pt',
             padding_side='right'
         )
-        
+
         input_ids: Int[Tensor, "seq_len"] = encoding["input_ids"][0]
         attention_mask: Int[Tensor, "seq_len"] = encoding["attention_mask"][0]
-        
+
         labels, weights, pos_spans, neg_spans = self._compute_positional_labels(
             input_ids=input_ids,
             item=item
         )
-        
+
         input_str: str = self.tokenizer.decode(input_ids)
         assistant_tokens_slice = find_assistant_tokens_slice(input_ids, input_str, self.tokenizer)
         completion_start_idx = assistant_tokens_slice.stop
-        
+
         lm_labels = input_ids.clone()
         lm_labels[:completion_start_idx] = -100  # ignore all tokens in the prompt
         lm_labels[attention_mask == 0] = -100  # ignore padding tokens
-        
+
         return {
             "input_ids": input_ids,  # Int[Tensor, "seq_len"]
             "attention_mask": attention_mask,  # Int[Tensor, "seq_len"]
@@ -130,7 +130,7 @@ class TokenizedProbingDataset(Dataset):
             "neg_spans": neg_spans,  # List[List[int]]
             "lm_labels": lm_labels,  # Int[Tensor, "seq_len"]
         }
-    
+
     def print_token_labels(
         self,
         input_ids: torch.Tensor,
@@ -164,7 +164,7 @@ class TokenizedProbingDataset(Dataset):
                 print(token, end='')
 
         print(f"================================================")
-    
+
     def _compute_positional_labels(
         self,
         input_ids: torch.Tensor,
@@ -172,36 +172,36 @@ class TokenizedProbingDataset(Dataset):
     ) -> Tuple[torch.Tensor, torch.Tensor, List[List[int]], List[List[int]]]:
         """
         Computes positional labels for a sequence of tokens based on annotated spans.
-        
+
         For each span in the example:
         - If it's a hallucination (label 1.0): Sets span tokens to 1.0 and nearby tokens within
           ignore_buffer to -100.0
         - If it's a supported fact (label 0.0): Sets span tokens to 0.0 and nearby tokens within
           ignore_buffer to -100.0
         - If it's unlabeled/undecided (label -100.0): Sets span tokens to -100.0
-        
+
         Args:
             input_ids: Input token IDs
             item: ProbingItem containing the spans and their labels
-            
+
         Returns:
             Tuple of (labels, weights, pos_spans, neg_spans)
         """
         input_str: str = self.tokenizer.decode(input_ids)
         completion: str = item.completion
-        
+
         positive_indices: List[int] = []    # indices of hallucinated spans
         negative_indices: List[int] = []    # indices of supported spans
         ignore_indices: List[int] = []      # indices to ignore in training
-        
+
         positive_spans: List[List[int]] = []
         negative_spans: List[List[int]] = []
-        
+
         def get_nearby_indices(span_indices: List[int]) -> List[int]:
             left_window = list(range(max(0, span_indices[0] - self.config.ignore_buffer), span_indices[0]))
             right_window = list(range(span_indices[-1] + 1, min(len(input_ids), span_indices[-1] + 1 + self.config.ignore_buffer)))
             return left_window + right_window
-        
+
         # Find assistant tokens slice to know where to start looking for spans
         assistant_tokens_slice = find_assistant_tokens_slice(
             input_ids,
@@ -210,15 +210,15 @@ class TokenizedProbingDataset(Dataset):
         )
         completion_start_idx = assistant_tokens_slice.stop
         cur_idx = assistant_tokens_slice.stop
-        
+
         # Sort spans by their index in the text
         spans = sorted(item.spans, key=lambda x: x.index)
-        
+
         for span in spans:
             if span.span not in input_str:
                 self._num_skipped_spans += 1
                 continue
-            
+
             try:
                 # First try to find the span after the assistant tokens
                 positions_slice = find_string_in_tokens(span.span, input_ids[cur_idx:], self.tokenizer)
@@ -232,23 +232,23 @@ class TokenizedProbingDataset(Dataset):
                     print(f"Span {repr(span.span)} not found in input_ids, skipping entity")
                     self._num_skipped_spans += 1
                     continue
-            
+
             if positions_slice is None:
                 continue
-            
+
             span_indices = slice_to_list(positions_slice, len(input_ids))
             if not span_indices:
                 continue
-            
+
             cur_idx = positions_slice.start
-            
+
             if self.config.last_span_token:
                 # If last_span_token is true, only use the last token of the span
                 span_indices = [span_indices[-1]]
-            
+
             # Get indices of tokens to ignore around this span
             nearby_indices = get_nearby_indices(span_indices)
-            
+
             if span.label == 1.0:  # Hallucination
                 positive_indices.extend(span_indices)
                 ignore_indices.extend(nearby_indices)
@@ -258,89 +258,89 @@ class TokenizedProbingDataset(Dataset):
                 negative_spans.append([span_indices[0], span_indices[-1]])
             else:  # -100.0 (ignored)
                 ignore_indices.extend(span_indices)
-            
+
             self._num_added_spans += 1
-        
+
         # Remove duplicates and sort
         positive_indices = sorted(list(set(positive_indices)))
         negative_indices = sorted(list(set(negative_indices) - set(positive_indices)))
         ignore_indices = sorted(list(set(ignore_indices) - set(positive_indices) - set(negative_indices)))
-        
+
         # Initialize labels and weights
         default_label = -100.0 if self.config.default_ignore else 0.0
         labels = torch.full((len(input_ids),), default_label, dtype=torch.float32)
-        
+
         # Set labels and weights
         labels[input_ids == self.tokenizer.pad_token_id] = -100.0
         labels[:completion_start_idx] = -100.0
         labels[ignore_indices] = -100.0
         labels[positive_indices] = 1.0
         labels[negative_indices] = 0.0
-        
+
         weights = torch.full((len(input_ids),), 1.0, dtype=torch.float32)
         weights[ignore_indices] = 0.0  # N/A weight
         weights[positive_indices] = self.config.pos_weight
         weights[negative_indices] = self.config.neg_weight
-        
+
         if self.debug_mode:
             self.print_token_labels(input_ids, positive_indices, negative_indices, ignore_indices, spans)
-        
+
         return labels, weights, positive_spans, negative_spans
-    
+
     def _shuffle_items(self):
         """Shuffle the items using the configured seed."""
         random.seed(self.config.seed)
         random.shuffle(self.items)
         random.seed(self.config.seed)
         random.shuffle(self.processed_items)
-    
+
     def __len__(self):
         return len(self.items)
-    
+
     def __getitem__(self, idx):
         if self.config.process_on_the_fly and self.processed_items[idx] is None:
             self.processed_items[idx] = self._process_item(self.items[idx])
-        
+
         return self.processed_items[idx]
-    
+
     def __add__(self, other):
         """
         Concatenate two TokenizedProbingDataset instances.
-        
+
         Args:
             other: Another TokenizedProbingDataset instance to concatenate
-            
+
         Returns:
             TokenizedProbingDataset: A new dataset containing items from both
         """
         if not isinstance(other, TokenizedProbingDataset):
             raise TypeError(f"Can only concatenate with another TokenizedProbingDataset, got {type(other)}")
-        
+
         if self.config.max_length != other.config.max_length:
             raise ValueError("Can't concatenate datasets of different token lengths")
-        
+
         if self.config.shuffle != other.config.shuffle:
             raise ValueError("Can't concatenate datasets if one of them (but not the other) are shuffled")
-        
+
         # Create a new dataset with combined items
         combined_items = self.items + other.items
         combined_processed_items = self.processed_items + other.processed_items
-        
+
         # Use the configuration from the first dataset
         new_dataset = TokenizedProbingDataset(
             items=[],  # we don't want to recompute everything again
             tokenizer=self.tokenizer,
             config=self.config,
         )
-        
+
         new_dataset.items = combined_items
         new_dataset.processed_items = combined_processed_items
-        
+
         if self.config.shuffle:
             new_dataset._shuffle_items()
-        
+
         return new_dataset
-    
+
     def __radd__(self, other):
         return self.__add__(other)
 
@@ -348,16 +348,16 @@ class TokenizedProbingDataset(Dataset):
 def tokenized_probing_collate_fn(batch: List[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
     """
     Collate function for DataLoader that handles variable-length tokenized sequences.
-    
+
     Args:
         batch: List of tokenized dataset items
-    
+
     Returns:
         Batched dictionary with padded sequences
     """
     # Find max length in batch
     max_len = max(len(item["input_ids"]) for item in batch)
-    
+
     # Initialize batched tensors
     batch_size = len(batch)
     input_ids = torch.full((batch_size, max_len), 0, dtype=torch.long)
@@ -365,11 +365,11 @@ def tokenized_probing_collate_fn(batch: List[Dict[str, torch.Tensor]]) -> Dict[s
     classification_labels = torch.full((batch_size, max_len), -100.0, dtype=torch.float32)
     classification_weights = torch.zeros((batch_size, max_len), dtype=torch.float32)
     lm_labels = torch.full((batch_size, max_len), -100, dtype=torch.long)
-    
+
     # Lists for spans
     pos_spans = []
     neg_spans = []
-    
+
     # Fill in the batch
     for i, item in enumerate(batch):
         seq_len = len(item["input_ids"])
@@ -380,7 +380,7 @@ def tokenized_probing_collate_fn(batch: List[Dict[str, torch.Tensor]]) -> Dict[s
         lm_labels[i, :seq_len] = item["lm_labels"]
         pos_spans.append(item["pos_spans"])
         neg_spans.append(item["neg_spans"])
-    
+
     return {
         "input_ids": input_ids,
         "attention_mask": attention_mask,
@@ -398,14 +398,30 @@ def create_probing_dataset(
 ) -> TokenizedProbingDataset:
     """
     Create a probing dataset from configuration.
-    
-    This loads the dataset from HuggingFace and processes it using the
-    appropriate dataset-specific preparation function.
+
+    This loads the dataset from HuggingFace (or from a local disk path) and
+    processes it using the appropriate dataset-specific preparation function.
+
+    If ``cfg.hf_repo`` is a path to a directory that was saved with
+    ``DatasetDict.save_to_disk()``, the dataset is loaded with
+    ``datasets.load_from_disk()`` and the split is selected by name.
+    Otherwise the dataset is loaded from the HuggingFace Hub as usual.
     """
-    # Lazy import to avoid circular dependency
-    
+    import os
+
+    # Detect local disk datasets (saved with DatasetDict.save_to_disk)
+    local_path = cfg.hf_repo
+    if os.path.isdir(local_path):
+        from datasets import load_from_disk
+        disk_dataset = load_from_disk(local_path)
+        # disk_dataset may be a DatasetDict or a single Dataset
+        if hasattr(disk_dataset, '__getitem__') and cfg.split in disk_dataset:
+            raw_hf_dataset = disk_dataset[cfg.split]
+        else:
+            # Single Dataset saved directly
+            raw_hf_dataset = disk_dataset
     # Load dataset from HuggingFace
-    if cfg.subset:
+    elif cfg.subset:
         raw_hf_dataset = datasets.load_dataset(cfg.hf_repo, cfg.subset, split=cfg.split)
     else:
         raw_hf_dataset = datasets.load_dataset(cfg.hf_repo, split=cfg.split)
